@@ -1,0 +1,12 @@
+#!/bin/sh
+# alma-remote entry point. Requires Bun at runtime: it must be on PATH
+# (or installed in the standard ~/.bun/bin location, used as fallback).
+if command -v bun >/dev/null 2>&1; then
+    BUN=bun
+elif [ -x "$HOME/.bun/bin/bun" ]; then
+    BUN="$HOME/.bun/bin/bun"
+else
+    echo "alma-remote: bun not found (install Bun and put it on PATH)" >&2
+    exit 127
+fi
+exec "$BUN" run "$(dirname "$0")/src/cli.ts" "$@"

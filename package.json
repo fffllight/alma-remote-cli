@@ -1,0 +1,20 @@
+{
+  "bin": {
+    "alma-remote": "./src/cli.ts"
+  },
+  "description": "Minimal headless client for Alma Remote Access (relay E2E tunnel), built on the upstream yetone/alma relayE2E protocol code (MIT).",
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.0",
+    "vitest": "^4.0.14",
+    "ws": "^8.23.4"
+  },
+  "name": "alma-remote-cli",
+  "private": true,
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

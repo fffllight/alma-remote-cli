@@ -1,0 +1,5 @@
+id: "custom.alma-pc"
+title: "Alma PC"
+description: "Reach the Alma Desktop on the user's Windows PC through the Alma Remote relay: probe it, list its threads, hand it tasks in new threads, and read the replies."
+include_in_prompt: true
+require_auth: false
