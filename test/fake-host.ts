@@ -42,9 +42,23 @@ function answer(session: E2ESession, frame: Record<string, unknown>): void {
         } else if (mode === 'bad') {
             // HTTP 200 but not a recognisable health response.
             respond(200, { unexpected: true });
+        } else if (mode === 'unhealthy') {
+            // Explicitly unhealthy, even though a normal app name is present.
+            respond(200, { ok: false, status: 'error', app: 'alma-fake-host', name: 'alma-fake-host', version: '0.0.0-test' });
         } else {
             respond(200, { ok: true, app: 'alma-fake-host', version: '0.0.0-test' });
         }
+    } else if (method === 'GET' && path === '/api/zero-status') {
+        // Invalid status frame: must never be read as a confirmed 200.
+        void session.sendFrame({ t: 'hres', id, status: 0, headers: { 'content-type': 'application/json' } });
+        void session.sendFrame({ t: 'hend', id });
+    } else if (method === 'GET' && path === '/api/head-error') {
+        // Status head arrived, then the body stream errors.
+        void session.sendFrame({ t: 'hres', id, status: 200, headers: { 'content-type': 'application/json' } });
+        void session.sendFrame({ t: 'herr', id, message: 'body read failed' });
+    } else if (method === 'GET' && path === '/api/head-hang') {
+        // Status head arrived, then the body never completes.
+        void session.sendFrame({ t: 'hres', id, status: 200, headers: { 'content-type': 'application/json' } });
     } else if (method === 'GET' && path === '/api/leak') {
         // Deliberately reflects the connect code in the response body, to
         // prove the CLI withholds credential-bearing responses.

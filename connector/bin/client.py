@@ -92,12 +92,50 @@ EFFORT_RE = re.compile(r"^[A-Za-z]{2,20}$")
 
 def scrub_text(value, cap=500):
     """Scrub for DIAGNOSTIC text: pairing-link redaction, control-character
-    stripping, and a length cap."""
+    stripping, and a length cap. Lone surrogates are replaced too, so a
+    diagnostic field can never make the JSON output unencodable."""
     if not isinstance(value, str):
         value = str(value)
     value = PAIRING_LINK_RE.sub("[redacted pairing link]", value)
-    value = "".join(ch if ch in "\n\t" or ord(ch) >= 0x20 and ord(ch) != 0x7F else " " for ch in value)
+    value = "".join(
+        ch
+        if (ch in "\n\t" or (ord(ch) >= 0x20 and ord(ch) != 0x7F)) and not (0xD800 <= ord(ch) <= 0xDFFF)
+        else " "
+        for ch in value
+    )
     return value[:cap]
+
+
+CATEGORY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+def safe_category(value, default="TUNNEL_ERROR"):
+    """Only a stable machine-readable category token is forwarded; anything
+    else (including link-shaped peer text) falls back to a fixed default."""
+    return value if isinstance(value, str) and CATEGORY_RE.match(value) else default
+
+
+def sanitize_diagnostic(value, depth=0, cap=500):
+    """Recursively scrub a diagnostic JSON value (probe/status fields):
+    pairing-link shapes and control characters in strings and keys, with a
+    bounded depth/size so host-controlled structures cannot balloon."""
+    if depth > 8:
+        return "[truncated]"
+    if isinstance(value, str):
+        return scrub_text(value, cap=cap)
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, list):
+        return [sanitize_diagnostic(item, depth + 1, cap) for item in value[:200]]
+    if isinstance(value, dict):
+        out = {}
+        for key, item in list(value.items())[:200]:
+            safe_key = scrub_text(key, cap=100) if isinstance(key, str) else scrub_text(str(key), cap=100)
+            out[safe_key] = sanitize_diagnostic(item, depth + 1, cap)
+        return out
+    return scrub_text(str(value), cap=cap)
 
 
 def scrub_content(value):
@@ -142,8 +180,8 @@ class AlmaPcHttpError(AlmaPcError):
 class AlmaPcTimeout(AlmaPcError):
     """A subprocess or stage exceeded its allotted time."""
 
-    def __init__(self, message, thread_id=None):
-        super().__init__(message, category="TIMEOUT", thread_id=thread_id)
+    def __init__(self, message, thread_id=None, http_status=None):
+        super().__init__(message, category="TIMEOUT", thread_id=thread_id, http_status=http_status)
 
 
 def valid_thread_id(value):
@@ -172,8 +210,21 @@ def run_alma_remote(argv, timeout=FETCH_TIMEOUT_SEC, stdin_text=None):
             timeout=timeout,
             env=env,
         )
-    except subprocess.TimeoutExpired:
-        raise AlmaPcTimeout(f"alma-remote {argv[0]} did not answer within {timeout}s") from None
+    except subprocess.TimeoutExpired as exc:
+        # The CLI may already have printed its structured status line (for
+        # example an HTTP status learned before a slow body read). Preserve
+        # that known HTTP status on the timeout error instead of losing it.
+        carried = None
+        partial = exc.stderr
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", "replace")
+        if isinstance(partial, str):
+            parsed = parse_status_line(partial)
+            if isinstance(parsed, dict) and parsed.get("kind") in ("http", "error"):
+                value = parsed.get("status")
+                if isinstance(value, int) and not isinstance(value, bool):
+                    carried = value
+        raise AlmaPcTimeout(f"alma-remote {argv[0]} did not answer within {timeout}s", http_status=carried) from None
     except OSError:
         raise AlmaPcError("could not run alma-remote", category="CLI_UNAVAILABLE") from None
     if len(proc.stdout) > MAX_STDOUT_BYTES or len(proc.stderr) > MAX_STDERR_BYTES:
@@ -199,15 +250,16 @@ def parse_status_line(stderr):
     return None
 
 
-def fetch_json(method, path, body=None, timeout=FETCH_TIMEOUT_SEC):
-    """Call the PC Alma API through the tunnel and parse the JSON response.
+def fetch_json_response(method, path, body=None, timeout=FETCH_TIMEOUT_SEC):
+    """Call the PC Alma API through the tunnel; return (parsed_json, status).
 
     The HTTP status comes from alma-remote's structured status line,
     before any body parsing, and is cross-checked against the child exit
-    code (the CLI exits 0 exactly when the host answered < 400, 1 when it
-    answered >= 400, 2/3 for local/tunnel errors). Any inconsistency —
-    missing status, status/exit-code mismatch — is INVALID_RESPONSE, so a
-    garbled transport can never be misread as a confirmed write.
+    code (the CLI exits 0 when the host answered < 400, 1 when it answered
+    >= 400, 2/3 for local/tunnel errors). Only a real 2xx answer is a
+    successful read/write: 1xx, 0, negative or out-of-range statuses,
+    missing status, and status/exit-code mismatches are INVALID_RESPONSE,
+    so a garbled transport can never be misread as a confirmed write.
 
     Raises AlmaPcHttpError for host HTTP error statuses (4xx/5xx),
     AlmaPcError with category HTTP_REDIRECT for 3xx (never a confirmed
@@ -224,9 +276,21 @@ def fetch_json(method, path, body=None, timeout=FETCH_TIMEOUT_SEC):
         http_status = status.get("status")
         if not isinstance(http_status, int) or isinstance(http_status, bool):
             raise AlmaPcError("alma-remote status line carried no valid HTTP status", category="INVALID_RESPONSE")
+        if http_status < 100 or http_status > 599:
+            raise AlmaPcError(
+                f"host returned an invalid HTTP status ({http_status})",
+                category="INVALID_RESPONSE",
+                http_status=http_status,
+            )
         if (http_status < 400 and code != 0) or (http_status >= 400 and code != 1):
             raise AlmaPcError(
                 f"alma-remote exit code {code} contradicts HTTP status {http_status}",
+                category="INVALID_RESPONSE",
+                http_status=http_status,
+            )
+        if http_status < 200:
+            raise AlmaPcError(
+                f"host answered HTTP {http_status} (informational); this is not a successful result",
                 category="INVALID_RESPONSE",
                 http_status=http_status,
             )
@@ -249,11 +313,11 @@ def fetch_json(method, path, body=None, timeout=FETCH_TIMEOUT_SEC):
         if not payload:
             raise AlmaPcError(f"Alma API {method} {path} returned no body", category="INVALID_RESPONSE", http_status=http_status)
         try:
-            return json.loads(payload)
+            return json.loads(payload), http_status
         except ValueError:
             raise AlmaPcError(f"Alma API {method} {path} returned non-JSON output", category="INVALID_RESPONSE", http_status=http_status) from None
     if status is not None and status.get("kind") == "error":
-        category = status.get("category") if isinstance(status.get("category"), str) else "TUNNEL_ERROR"
+        category = safe_category(status.get("category"), "TUNNEL_ERROR")
         carried = status.get("status")
         carried = carried if isinstance(carried, int) and not isinstance(carried, bool) else None
         if code not in (2, 3):
@@ -268,6 +332,10 @@ def fetch_json(method, path, body=None, timeout=FETCH_TIMEOUT_SEC):
     raise AlmaPcError(f"alma-remote returned an unparseable result (exit {code})", category="INVALID_RESPONSE")
 
 
+def fetch_json(method, path, body=None, timeout=FETCH_TIMEOUT_SEC):
+    return fetch_json_response(method, path, body=body, timeout=timeout)[0]
+
+
 def probe():
     code, stdout, _stderr = run_alma_remote(["probe"])
     text = stdout.strip()
@@ -279,7 +347,9 @@ def probe():
         raise AlmaPcError("probe produced no valid JSON output", category="INVALID_RESPONSE")
     if parsed["ok"] and code != 0:
         raise AlmaPcError(f"probe reported ok but alma-remote exited {code}", category="INVALID_RESPONSE")
-    print(json.dumps(parsed, ensure_ascii=False))
+    # Probe fields are host-controlled: scrub every string/key (including
+    # link-shaped values) before forwarding, and never print the raw body.
+    print(json.dumps(sanitize_diagnostic(parsed, cap=500), ensure_ascii=False))
     if parsed["ok"]:
         return 0
     return code if code in (1, 2, 3) else 1
@@ -334,7 +404,7 @@ def last_activity(thread):
             fallback = value
     if best_ms is not None:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(best_ms / 1000))
-    return fallback
+    return scrub_text(fallback, cap=100) if isinstance(fallback, str) else fallback
 
 
 def list_threads(limit):
@@ -358,21 +428,27 @@ def list_threads(limit):
     return 0
 
 
-def run_status(thread_id, timeout=FETCH_TIMEOUT_SEC):
+def run_status_response(thread_id, timeout=FETCH_TIMEOUT_SEC):
     quoted = urllib.parse.quote(thread_id, safe="")
-    data = fetch_json("GET", f"/api/threads/{quoted}/run-status?reply=1", timeout=timeout)
+    data, http_status = fetch_json_response("GET", f"/api/threads/{quoted}/run-status?reply=1", timeout=timeout)
     if not isinstance(data, dict):
-        raise AlmaPcError("run-status did not return an object", category="INVALID_RESPONSE")
+        raise AlmaPcError("run-status did not return an object", category="INVALID_RESPONSE", http_status=http_status)
     if "busy" in data and not isinstance(data["busy"], bool):
-        raise AlmaPcError("run-status field 'busy' is not a boolean", category="INVALID_RESPONSE")
-    return data
+        raise AlmaPcError("run-status field 'busy' is not a boolean", category="INVALID_RESPONSE", http_status=http_status)
+    return data, http_status
+
+
+def run_status(thread_id, timeout=FETCH_TIMEOUT_SEC):
+    return run_status_response(thread_id, timeout=timeout)[0]
 
 
 def fetch_messages_page(thread_id, offset, limit, timeout=FETCH_TIMEOUT_SEC):
     quoted = urllib.parse.quote(thread_id, safe="")
-    page = fetch_json("GET", f"/api/threads/{quoted}/messages?page=1&limit={limit}&offset={offset}", timeout=timeout)
+    page, http_status = fetch_json_response(
+        "GET", f"/api/threads/{quoted}/messages?page=1&limit={limit}&offset={offset}", timeout=timeout
+    )
     if not isinstance(page, dict) or not isinstance(page.get("messages"), list):
-        raise AlmaPcError("messages page has an unexpected shape", category="INVALID_RESPONSE")
+        raise AlmaPcError("messages page has an unexpected shape", category="INVALID_RESPONSE", http_status=http_status)
     return page
 
 
@@ -388,21 +464,21 @@ def thread_status(thread_id):
     if isinstance(reasons, list):
         reasons = [scrub_text(r, cap=200) if isinstance(r, str) else r for r in reasons]
     output = {
-        "thread_id": thread_id,
+        "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
         "title": scrub_text(status["title"], cap=200) if isinstance(status.get("title"), str) else status.get("title"),
         "busy": status.get("busy"),
         "isGenerating": bool((status.get("activity") or {}).get("generating")) if isinstance(status.get("activity"), dict) else False,
-        "state": status.get("state"),
+        "state": scrub_text(status.get("state"), cap=100) if isinstance(status.get("state"), str) else status.get("state"),
         "reasons": reasons,
         "message_count": None,
     }
     try:
         output["message_count"] = message_count(thread_id)
     except AlmaPcError as error:
-        output["message_count_error"] = error.category
+        output["message_count_error"] = safe_category(error.category)
     if isinstance(status.get("error"), str):
         output["error"] = scrub_text(status["error"], cap=300)
-    print(json.dumps(output, ensure_ascii=False))
+    print(json.dumps(sanitize_diagnostic(output, cap=500), ensure_ascii=False))
     return 0
 
 
@@ -536,12 +612,16 @@ def create_thread(title, model=None, effort=None, workspace_id=DEFAULT_WORKSPACE
         body["model"] = model
     if effort:
         body["reasoningEffort"] = effort
-    created = fetch_json("POST", "/api/threads", body, timeout=timeout)
+    created, http_status = fetch_json_response("POST", "/api/threads", body, timeout=timeout)
     if not isinstance(created, dict):
-        raise AlmaPcError("POST /api/threads returned a non-object response", category="INVALID_RESPONSE")
+        raise AlmaPcError("POST /api/threads returned a non-object response", category="INVALID_RESPONSE", http_status=http_status)
     thread_id = created.get("id")
     if not valid_thread_id(thread_id):
-        raise AlmaPcError("POST /api/threads returned a missing or malformed thread id", category="INVALID_RESPONSE")
+        raise AlmaPcError(
+            "POST /api/threads returned a missing or malformed thread id",
+            category="INVALID_RESPONSE",
+            http_status=http_status,
+        )
     return thread_id
 
 
@@ -558,9 +638,14 @@ def send_message(thread_id, text, model=None, effort=None, timeout=FETCH_TIMEOUT
     if effort:
         body["reasoningEffort"] = effort
     quoted = urllib.parse.quote(thread_id, safe="")
-    result = fetch_json("POST", f"/api/threads/{quoted}/send", body, timeout=timeout)
+    result, http_status = fetch_json_response("POST", f"/api/threads/{quoted}/send", body, timeout=timeout)
     if not isinstance(result, dict) or result.get("ok") is not True:
-        raise AlmaPcError("send response did not confirm acceptance", category="WRITE_UNCONFIRMED", thread_id=thread_id)
+        raise AlmaPcError(
+            "send response did not confirm acceptance",
+            category="WRITE_UNCONFIRMED",
+            thread_id=thread_id,
+            http_status=http_status,
+        )
     return result
 
 
@@ -580,22 +665,22 @@ def _write_failure_output(stage, error, thread_id=None, created_new=False):
             "stage": stage,
             "http_status": error.status,
             "error": scrub_text(str(error), cap=300),
-            "category": error.category,
+            "category": safe_category(error.category, "HTTP_ERROR"),
         }
     else:
         outcome = {
             "write_result": "unknown",
             "stage": stage,
             "error": scrub_text(str(error), cap=300),
-            "category": getattr(error, "category", "ERROR"),
+            "category": safe_category(getattr(error, "category", None), "ERROR"),
             "note": "the write may or may not have landed; check state before deciding — do not resend blindly",
         }
-        if isinstance(http_status, int):
+        if isinstance(http_status, int) and not isinstance(http_status, bool):
             outcome["http_status"] = http_status
     if thread_id is not None:
-        outcome["thread_id"] = thread_id
+        outcome["thread_id"] = scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id
         outcome["created_new_thread"] = created_new
-    print(json.dumps(outcome, ensure_ascii=False))
+    print(json.dumps(sanitize_diagnostic(outcome, cap=500), ensure_ascii=False))
     return 1
 
 
@@ -626,37 +711,42 @@ def ask_agent(task, title=None, model=None, effort=None, thread_id=None, workspa
     except AlmaPcError as error:
         return _write_failure_output("send", error, thread_id=thread_id, created_new=created_new)
     output = {
-        "thread_id": thread_id,
+        "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
         "created_new_thread": created_new,
         "sent": True,
         "write_result": "confirmed",
     }
     if created_new:
-        output["workspace_id"] = None if workspace_id in ("none", "", None) else workspace_id
+        output["workspace_id"] = (
+            None
+            if workspace_id in ("none", "", None)
+            else scrub_text(workspace_id, cap=200)
+            if isinstance(workspace_id, str)
+            else workspace_id
+        )
     if isinstance(result.get("model"), str):
         output["model"] = scrub_text(result["model"], cap=200)
-    print(json.dumps(output, ensure_ascii=False))
+    print(json.dumps(sanitize_diagnostic(output, cap=500), ensure_ascii=False))
     return 0
 
 
-def _sync_timeout_output(thread_id, created_new, timeout_sec, stage, write_result):
-    print(
-        json.dumps(
-            {
-                "thread_id": thread_id,
-                "created_new_thread": created_new,
-                "state": "timeout",
-                "timed_out": True,
-                "stage": stage,
-                "write_result": write_result,
-                "note": (
-                    f"no confirmed result within the {timeout_sec}s budget; the remote state was not verified "
-                    "— follow up with thread_status / thread_result on this thread id, do not resend"
-                ),
-            },
-            ensure_ascii=False,
-        )
-    )
+def _sync_timeout_output(thread_id, created_new, timeout_sec, stage, write_result, http_status=None):
+    output = {
+        "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
+        "created_new_thread": created_new,
+        "state": "timeout",
+        "timed_out": True,
+        "stage": stage,
+        "write_result": write_result,
+        "category": "TIMEOUT",
+        "note": (
+            f"no confirmed result within the {timeout_sec}s budget; the remote state was not verified "
+            "— follow up with thread_status / thread_result on this thread id, do not resend"
+        ),
+    }
+    if isinstance(http_status, int) and not isinstance(http_status, bool):
+        output["http_status"] = http_status
+    print(json.dumps(sanitize_diagnostic(output, cap=500), ensure_ascii=False))
     return 124
 
 
@@ -671,13 +761,21 @@ def _bound_reply(thread_id, baseline, task_text, last_status, timeout_fn):
 
     Binding uses the strongest server-side signals available, in order:
     1. Our own user message row (found by exact task text after the
-       pre-send baseline) anchors the turn; the candidate is the first
-       assistant row after it with no other user row in between.
+       pre-send baseline) anchors the turn. It must be UNIQUE among the
+       rows considered: two concurrent identical-text tasks make the
+       match ambiguous, so neither may be confirmed. The candidate is the
+       FINAL non-empty assistant row after it (before any next user row):
+       a staged/progress assistant message must never be reported as the
+       complete final reply.
     2. When ids exist, the candidate's server message id must equal the
        run-status reply's messageId, and must differ from the pre-send
        reply's messageId.
-    3. When the baseline count is unknown, the candidate must satisfy the
-       messageId checks — position alone is not enough.
+    3. If BOTH the baseline message count and the baseline reply id are
+       unavailable, attribution is impossible (historical same-text turns
+       could masquerade as this run) — return None, never a guessed
+       success. When the baseline count is unknown but the baseline reply
+       id is known, the messageId checks above must hold; position alone
+       is not enough.
     No wall-clock comparisons are used anywhere: insufficient evidence
     returns None (the caller reports "unconfirmed"), never a guess.
     """
@@ -686,19 +784,27 @@ def _bound_reply(thread_id, baseline, task_text, last_status, timeout_fn):
     if not isinstance(status_reply_id, str) or not status_reply_id:
         status_reply_id = None
 
+    if baseline["total"] is None and baseline["reply_id"] is None:
+        # No pre-send anchor at all: a historical same-text task could
+        # match by text and status reply id. Refuse to guess.
+        return None
+
     if baseline["total"] is not None:
         rows = messages_after(thread_id, baseline["total"], timeout_fn=timeout_fn)
     else:
         rows = tail_rows(thread_id, 200, timeout_fn=timeout_fn)
 
-    user_idx = None
+    user_matches = []
     for idx, row in enumerate(rows):
         role, text = message_text(row)
         if role == "user" and text == task_text:
-            user_idx = idx
-            break
-    if user_idx is None:
+            user_matches.append(idx)
+    if len(user_matches) != 1:
+        # None means our row is not visible yet; more than one means
+        # concurrent identical tasks — neither is provably ours.
         return None
+    user_idx = user_matches[0]
+
     candidate = None
     candidate_id = None
     for row in rows[user_idx + 1:]:
@@ -706,9 +812,10 @@ def _bound_reply(thread_id, baseline, task_text, last_status, timeout_fn):
         if role == "user":
             return None  # another turn intervened; the next reply is not provably ours
         if role == "assistant" and text.strip():
+            # Keep scanning: the last assistant row before the next user
+            # row is the final reply (earlier ones may be staged/progress).
             candidate = text
             candidate_id = row_id(row)
-            break
     if candidate is None:
         return None
     if baseline["reply_id"] is not None and candidate_id is not None and candidate_id == baseline["reply_id"]:
@@ -720,8 +827,8 @@ def _bound_reply(thread_id, baseline, task_text, last_status, timeout_fn):
         if baseline["reply_id"] is not None and status_reply_id == baseline["reply_id"]:
             return None
     elif baseline["total"] is None:
-        # No baseline and no server reply id: position alone cannot prove
-        # attribution.
+        # No baseline count and no server reply id: position alone cannot
+        # prove attribution.
         return None
     return candidate
 
@@ -736,7 +843,8 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
     baseline stage consumed the budget. Any timeout in any stage exits
     124 and carries the thread id once one is known. Success requires
     state == "done" plus a reply bound to this run's send by server
-    message ids / row order (see _bound_reply).
+    message ids / row order (see _bound_reply), and the final reply's
+    scrubbing/serialization must finish inside the deadline too.
     """
     deadline = time.monotonic() + timeout_sec
     ctx = {"thread_id": thread_id, "created_new": False, "write_result": "unknown"}
@@ -750,8 +858,11 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
             raise AlmaPcTimeout("the sync deadline has expired", thread_id=ctx["thread_id"])
         return min(cap, budget)
 
-    def timed_out(stage):
-        return _sync_timeout_output(ctx["thread_id"], ctx["created_new"], timeout_sec, stage, ctx["write_result"])
+    def timed_out(stage, error=None):
+        carried = getattr(error, "http_status", None) if error is not None else None
+        return _sync_timeout_output(
+            ctx["thread_id"], ctx["created_new"], timeout_sec, stage, ctx["write_result"], http_status=carried
+        )
 
     # --- stage: create the thread -------------------------------------------
     if thread_id is None:
@@ -765,6 +876,7 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
                 print(
                     json.dumps(
                         {"write_result": "unknown", "stage": "create_thread", "state": "timeout", "timed_out": True,
+                         "category": "TIMEOUT",
                          "note": "thread creation timed out and no thread id is available; check list_threads before retrying"},
                         ensure_ascii=False,
                     )
@@ -780,7 +892,7 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
         baseline["total"] = message_count(thread_id, timeout=stage_timeout())
     except AlmaPcError as error:
         if _is_timeout_error(error):
-            return timed_out("baseline")
+            return timed_out("baseline", error)
         baseline["total"] = None
     try:
         pre_status = run_status(thread_id, timeout=stage_timeout())
@@ -789,7 +901,7 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
             baseline["reply_id"] = pre_reply["messageId"]
     except AlmaPcError as error:
         if _is_timeout_error(error):
-            return timed_out("baseline")
+            return timed_out("baseline", error)
         baseline["reply_id"] = None
     if remaining() <= 0:
         # The baseline consumed the budget: the send must NOT happen now.
@@ -802,23 +914,26 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
     except AlmaPcError as error:
         if _is_timeout_error(error):
             ctx["write_result"] = "unknown"
-            return timed_out("send")
+            return timed_out("send", error)
         return _write_failure_output("send", error, thread_id=thread_id, created_new=ctx["created_new"])
 
     # --- stage: poll until done, then fetch the bound reply -------------------
     def fail(error):
-        # Every sync output path carries write_result (acceptance case 4):
-        # operational failures in the poll/reply stages are reported as
+        # Every sync output path carries write_result and the known thread
+        # id: operational failures in the poll/reply stages are reported as
         # JSON here instead of escaping to the plain stderr handler.
-        print(
-            json.dumps(
-                {"thread_id": thread_id, "created_new_thread": ctx["created_new"], "state": "error",
-                 "write_result": ctx["write_result"], "category": getattr(error, "category", "ERROR"),
-                 "error": scrub_text(str(error), cap=300)},
-                ensure_ascii=False,
-            ),
-            file=sys.stderr,
-        )
+        outcome = {
+            "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
+            "created_new_thread": ctx["created_new"],
+            "state": "error",
+            "write_result": ctx["write_result"],
+            "category": safe_category(getattr(error, "category", None), "ERROR"),
+            "error": scrub_text(str(error), cap=300),
+        }
+        carried = getattr(error, "http_status", None)
+        if isinstance(carried, int) and not isinstance(carried, bool):
+            outcome["http_status"] = carried
+        print(json.dumps(sanitize_diagnostic(outcome, cap=500), ensure_ascii=False), file=sys.stderr)
         return 1
 
     last_status = None
@@ -826,42 +941,38 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
         if remaining() <= 0:
             return timed_out("poll")
         try:
-            last_status = run_status(thread_id, timeout=stage_timeout())
+            last_status, status_http = run_status_response(thread_id, timeout=stage_timeout())
         except AlmaPcError as error:
             if _is_timeout_error(error):
-                return timed_out("poll")
+                return timed_out("poll", error)
             if remaining() <= 0:
-                return timed_out("poll")
+                return timed_out("poll", error)
             return fail(error)
         busy = last_status.get("busy")
         if not isinstance(busy, bool):
-            return fail(AlmaPcError("run-status is missing a boolean 'busy' field", category="INVALID_RESPONSE", thread_id=thread_id))
+            return fail(AlmaPcError("run-status is missing a boolean 'busy' field", category="INVALID_RESPONSE", thread_id=thread_id, http_status=status_http))
         state = last_status.get("state")
         if state == "error":
-            print(
-                json.dumps(
-                    {
-                        "thread_id": thread_id,
-                        "created_new_thread": ctx["created_new"],
-                        "state": "error",
-                        "write_result": ctx["write_result"],
-                        "error": scrub_text(last_status["error"], cap=300) if isinstance(last_status.get("error"), str) else "the turn ended in error",
-                    },
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-            )
+            outcome = {
+                "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
+                "created_new_thread": ctx["created_new"],
+                "state": "error",
+                "write_result": ctx["write_result"],
+                "http_status": status_http,
+                "error": scrub_text(last_status["error"], cap=300) if isinstance(last_status.get("error"), str) else "the turn ended in error",
+            }
+            print(json.dumps(sanitize_diagnostic(outcome, cap=500), ensure_ascii=False), file=sys.stderr)
             return 1
         if state == "stopped":
-            print(
-                json.dumps(
-                    {"thread_id": thread_id, "created_new_thread": ctx["created_new"], "state": "stopped",
-                     "write_result": ctx["write_result"],
-                     "note": "the turn was stopped on the host; this is not a successful completion"},
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-            )
+            outcome = {
+                "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
+                "created_new_thread": ctx["created_new"],
+                "state": "stopped",
+                "write_result": ctx["write_result"],
+                "http_status": status_http,
+                "note": "the turn was stopped on the host; this is not a successful completion",
+            }
+            print(json.dumps(sanitize_diagnostic(outcome, cap=500), ensure_ascii=False), file=sys.stderr)
             return 1
         if not busy:
             if state == "done":
@@ -869,28 +980,60 @@ def ask_agent_sync(task, timeout_sec, title=None, model=None, effort=None, threa
                     reply = _bound_reply(thread_id, baseline, task, last_status, stage_timeout)
                 except AlmaPcError as error:
                     if _is_timeout_error(error):
-                        return timed_out("reply")
-                    reply = None
+                        return timed_out("reply", error)
+                    return fail(error)
                 if reply is not None:
                     if remaining() <= 0:
                         return timed_out("reply")
-                    print(
-                        json.dumps(
-                            {"thread_id": thread_id, "created_new_thread": ctx["created_new"], "state": "done",
-                             "write_result": ctx["write_result"], "reply": scrub_content(reply)},
-                            ensure_ascii=False,
+                    # Scrub + serialize BEFORE checking the deadline again:
+                    # processing a huge/slow reply must not report success
+                    # after the deadline has already expired. An unencodable
+                    # reply is an error outcome that still carries the known
+                    # thread_id and write_result.
+                    try:
+                        output = {
+                            "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
+                            "created_new_thread": ctx["created_new"],
+                            "state": "done",
+                            "write_result": ctx["write_result"],
+                            "reply": scrub_content(reply),
+                        }
+                        serialized = json.dumps(output, ensure_ascii=False)
+                        serialized.encode(sys.stdout.encoding or "utf-8")
+                    except Exception:
+                        return fail(
+                            AlmaPcError(
+                                "the final reply could not be encoded",
+                                category="INVALID_RESPONSE",
+                                thread_id=thread_id,
+                                http_status=status_http,
+                            )
                         )
-                    )
+                    if remaining() <= 0:
+                        return timed_out("reply")
+                    try:
+                        sys.stdout.write(serialized + "\n")
+                        sys.stdout.flush()
+                    except Exception:
+                        return fail(
+                            AlmaPcError(
+                                "the final reply could not be written",
+                                category="INVALID_RESPONSE",
+                                thread_id=thread_id,
+                                http_status=status_http,
+                            )
+                        )
                     return 0
-                print(
-                    json.dumps(
-                        {"thread_id": thread_id, "created_new_thread": ctx["created_new"], "state": "unconfirmed",
-                         "write_result": ctx["write_result"],
-                         "note": "the host reports done but no assistant reply could be bound to this turn; check thread_result"},
-                        ensure_ascii=False,
-                    ),
-                    file=sys.stderr,
-                )
+                outcome = {
+                    "thread_id": scrub_text(thread_id, cap=200) if isinstance(thread_id, str) else thread_id,
+                    "created_new_thread": ctx["created_new"],
+                    "state": "unconfirmed",
+                    "write_result": ctx["write_result"],
+                    "category": "WRITE_UNCONFIRMED",
+                    "http_status": status_http,
+                    "note": "the host reports done but no assistant reply could be bound to this turn; check thread_result",
+                }
+                print(json.dumps(sanitize_diagnostic(outcome, cap=500), ensure_ascii=False), file=sys.stderr)
                 return 1
             # Not busy but not done (running/idle/unknown): keep waiting
             # until the deadline; absence of "busy" alone is not success.
@@ -959,9 +1102,18 @@ def read_task(args):
     raise AlmaPcError("provide --task or --task-file", category="INVALID_ARGUMENT")
 
 
+class SafeArgumentParser(argparse.ArgumentParser):
+    """argparse normally echoes offending argument values in its error
+    messages; a credential-shaped value could leak that way. Every usage
+    error becomes a fixed, value-free INVALID_ARGUMENT."""
+
+    def error(self, message):
+        raise AlmaPcError("invalid command-line arguments (see --help)", category="INVALID_ARGUMENT")
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    parser = SafeArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True, parser_class=SafeArgumentParser)
 
     subparsers.add_parser("probe")
 
@@ -1038,8 +1190,13 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except AlmaPcError as error:
         exit_code = 2 if error.category == "INVALID_ARGUMENT" else 1
-        suffix = f" (thread_id: {error.thread_id})" if error.thread_id else ""
-        print(f"error: [{error.category}] {scrub_text(str(error), cap=300)}{suffix}", file=sys.stderr)
+        category = safe_category(error.category, "ERROR")
+        suffix = (
+            f" (thread_id: {scrub_text(error.thread_id, cap=200)})"
+            if isinstance(error.thread_id, str) and error.thread_id
+            else ""
+        )
+        print(f"error: [{category}] {scrub_text(str(error), cap=300)}{suffix}", file=sys.stderr)
         raise SystemExit(exit_code)
     except Exception:
         # Never leak a traceback: it could carry host-controlled text.

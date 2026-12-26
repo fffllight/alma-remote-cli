@@ -316,8 +316,16 @@ export class RelayE2EClient {
             case 'hres': {
                 const call = this.httpCalls.get(id);
                 if (!call) return;
+                const status = Number(frame.status);
+                // Never default a missing/zero/negative/1xx status to 200:
+                // only a real final HTTP status (2xx-5xx) is accepted.
+                if (!Number.isInteger(status) || status < 200 || status > 599) {
+                    call.headSent = true;
+                    call.rejectHead(new Error('Invalid HTTP status from host'));
+                    break;
+                }
                 call.headSent = true;
-                call.resolveHead({ status: Number(frame.status) || 200, headers: (frame.headers as Record<string, string>) || {} });
+                call.resolveHead({ status, headers: (frame.headers as Record<string, string>) || {} });
                 break;
             }
             case 'hchunk': {
