@@ -86,7 +86,7 @@ EOF
 ls -l ~/.config/alma-remote/
 ```
 
-目录应是 `drwx------`（0700）、文件应是 `-rw-------`（0600）。权限不对 CLI 会直接拒绝，而且它不会自动帮你改——自己 `chmod` 修好。如果某个文件曾经被别人读到过，别只改权限，直接回宿主重新生成一条新链接换上。
+目录应是 `drwx------`（0700）、文件应是 `-rw-------`（0600）。权限不对 CLI 会直接拒绝，而且它不会自动帮你改——自己 `chmod` 修好。它还会检查从根到直接父目录的整条路径：每一级都得是普通目录、不能有中间符号链接、属主是本人或 root、不能被人人或外部组改写（带 sticky 的 /tmp 这类除外）；配对文件本身必须恰好 0600，带 setuid/setgid/sticky 等特殊位也会被拒绝。如果某个文件曾经被别人读到过，别只改权限，直接回宿主重新生成一条新链接换上。
 
 **切换宿主**靠换配对文件，两种方式：
 
@@ -112,7 +112,7 @@ export ALMA_PAIRING_LINK_FILE=~/.config/alma-remote/pairing-link-mac
 {"ok":true,"status":200,"via":"relay","ms":1200,"host":{"name":"Alma","version":"…"}}
 ```
 
-看到 `"ok":true` 就说明通了。`ms` 是含建连的总耗时；失败时看输出里的 `category`，到第 9 节对号入座。多宿主时每条链接都这样验一遍（带上 `--link-file`）。
+看到 `"ok":true` 就说明通了。宿主健康接口明确返回不健康（`ok:false` 或 `status` 不是 `ok`）时，即使带了正常的 `app`/`name` 字段也不算健康。`ms` 是含建连的总耗时；失败时看输出里的 `category`，到第 9 节对号入座。多宿主时每条链接都这样验一遍（带上 `--link-file`）。连接器版的 `probe` 会对宿主返回的字段做同样的链接形态擦除。
 
 ## 6. 日常用法
 
@@ -123,7 +123,7 @@ export ALMA_PAIRING_LINK_FILE=~/.config/alma-remote/pairing-link-mac
 ./alma-remote fetch GET '/api/threads?fields=list'
 ```
 
-语法是 `fetch 方法 路径 [正文]`，路径写相对路径就行，别写完整 URL。正文不想出现在命令行里时用 `--body-stdin` 从标准输入读。注意：`fetch` 只管把请求送到，返回 2xx/3xx 都算退出 0——**「请求成功」不等于「任务被接受」**，派活请用下面的连接器，它把结果确认做严了。
+语法是 `fetch 方法 路径 [正文]`，路径写相对路径就行，别写完整 URL。正文不想出现在命令行里时用 `--body-stdin` 从标准输入读。注意：`fetch` 只管把请求送到，返回有效的 2xx/3xx 都算退出 0——**「请求成功」不等于「任务被接受」**，派活请用下面的连接器，它把结果确认做严了。宿主返回非法 HTTP 状态（0、负数、1xx）按 `INVALID_RESPONSE` 错误处理；响应头已到但读正文出错或超时，错误状态行仍保留已知的 `status` 和原始 `category`。
 
 ### 6.2 用连接器派活：六个命令
 
@@ -144,7 +144,7 @@ export ALMA_PAIRING_LINK_FILE=~/.config/alma-remote/pairing-link-mac
 python3 connector/bin/client.py ask_agent_sync --task '用一句话说明当前工作区的用途，不修改文件。' --timeout 600
 ```
 
-`--timeout` 单位是秒（默认 300），而且是**全程共用一个预算**：建 thread、发送、轮询、取回复都在这段时间里，不是每步各给一份。
+`--timeout` 单位是秒（默认 300），而且是**全程共用一个预算**：建 thread、发送、轮询、取回复以及最终回复的清理与序列化都在这段时间里，不是每步各给一份。同一用户消息后有多条 assistant 回复时只认最后一条完整回复；同文并发任务无法区分归属、或基线消息数与基线回复 ID 都拿不到时，会按未确认失败处理，不会猜。
 
 长任务分两步：
 

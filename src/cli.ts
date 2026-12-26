@@ -21,7 +21,7 @@
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { RelayE2EClient } from './lib/relayE2E/client';
 import { parseRemoteHandoffPairing, type RemoteHandoffPairing } from './lib/remoteHandoff';
 
@@ -122,6 +122,7 @@ interface Options {
     directUrl?: string;
     timeoutMs: number;
     headers: Record<string, string>;
+    headerNames: string[];
     bodyStdin: boolean;
     command: string;
     args: string[];
@@ -133,6 +134,7 @@ const USAGE = `usage:
               <probe | fetch METHOD PATH [BODY]>
 
   probe                 connect the tunnel and GET /api/health on the host
+                        (ok:false or status != ok is unhealthy even if app/name is present)
   fetch METHOD PATH     call the host Alma API through the tunnel,
                         e.g. fetch GET /api/health
                              fetch POST /api/threads '{"title":"hi"}'
@@ -143,12 +145,15 @@ const USAGE = `usage:
 Pairing link source (first hit wins, no fallback on error):
   --link-file PATH, $ALMA_PAIRING_LINK_FILE, $ALMA_PAIRING_LINK (raw link),
   ${DEFAULT_LINK_FILE}
-Link files must be regular files owned by you with mode 0600; anything else
-is refused. The link and its code are never printed.
+Link files must be regular files owned by you with mode exactly 0600 (no
+special bits); every directory component from the filesystem root to the
+parent must be a trusted plain directory with no symlink anywhere on the
+path. Anything else is refused. The link and its code are never printed.
 
-Exit codes: 0 = HTTP < 400; 1 = host answered HTTP >= 400; 2 = local error
-(usage / pairing / local refusal); 3 = tunnel error. Failures also carry a
-machine-readable category (see README).`;
+Exit codes: 0 = valid HTTP status < 400; 1 = host answered HTTP >= 400;
+2 = local error (usage / pairing / local refusal); 3 = tunnel error
+(including INVALID_RESPONSE for an invalid host status such as 0, negative
+or 1xx). Failures also carry a machine-readable category (see README).`;
 
 function invalidArg(message: string): CliError {
     return new CliError('INVALID_ARGUMENT', message);
@@ -157,7 +162,14 @@ function invalidArg(message: string): CliError {
 function parseArgs(argv: string[]): Options {
     // Null-prototype map: a header literally named "__proto__" must be
     // stored as data, not mutate the object's prototype.
-    const opts: Options = { timeoutMs: 30_000, headers: Object.create(null) as Record<string, string>, bodyStdin: false, command: '', args: [] };
+    const opts: Options = {
+        timeoutMs: 30_000,
+        headers: Object.create(null) as Record<string, string>,
+        headerNames: [],
+        bodyStdin: false,
+        command: '',
+        args: [],
+    };
     const positional: string[] = [];
     let afterTerminator = false;
     const valueFor = (i: number, flag: string): string => {
@@ -193,8 +205,9 @@ function parseArgs(argv: string[]): Options {
                 throw invalidArg('--header must be "Name: value" with a valid header name and a single-line value');
             }
             const key = name.toLowerCase();
-            if (key in opts.headers) throw invalidArg(`duplicate --header ${name}`);
+            if (key in opts.headers) throw invalidArg('duplicate --header option');
             opts.headers[key] = value;
+            opts.headerNames.push(name);
         } else if (!afterTerminator && a === '--body-stdin') {
             opts.bodyStdin = true;
         } else if (!afterTerminator && (a === '-h' || a === '--help')) {
@@ -253,18 +266,24 @@ function parseArgs(argv: string[]): Options {
 //   --link-file > $ALMA_PAIRING_LINK_FILE > $ALMA_PAIRING_LINK > default file
 // ---------------------------------------------------------------------------
 
-/** Every directory that holds the pairing file must itself be trustworthy:
- *  a plain directory (no symlink), owned by the current user or by root,
- *  and unable to let someone else replace the file (see the sticky-bit
- *  rule in the body). Components under the user's home are checked all
- *  the way up to and including the home directory; for a file outside
- *  the home, only the immediate parent directory is checked (ancestors
- *  above it are system directories outside our control). */
+/** Every directory component on the pairing file's path must be
+ *  trustworthy: a plain directory (no symlink at ANY component, including
+ *  intermediate ones), owned by the current user or by root, and unable
+ *  to let someone else replace the file (see the sticky-bit rule in the
+ *  body). The whole chain from the filesystem root down to the immediate
+ *  parent is checked, for files both inside and outside the home
+ *  directory; the path is walked component by component with lstat so an
+ *  intermediate symlink can never hide behind a following component. */
 function assertTrustedParentChain(file: string): void {
     const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-    const home = resolve(homedir());
-    let dir = dirname(resolve(file));
-    for (;;) {
+    const gid = typeof process.getgid === 'function' ? process.getgid() : undefined;
+    const absolute = isAbsolute(file) ? file : resolve(file);
+    const parts = absolute.split(sep);
+    // The final non-empty component is the pairing file itself (already
+    // lstat-checked by the caller); everything before it is a directory.
+    let lastIndex = parts.length - 1;
+    while (lastIndex >= 0 && (parts[lastIndex] === '' || parts[lastIndex] === '.')) lastIndex--;
+    const checkDir = (dir: string): void => {
         let lst;
         try {
             lst = lstatSync(dir);
@@ -286,19 +305,23 @@ function assertTrustedParentChain(file: string): void {
         // hold outside members: the root group, the current user's own
         // group, or 65534 (the conventional `nogroup`, which has no
         // members by definition).
-        const gid = typeof process.getgid === 'function' ? process.getgid() : undefined;
         const worldWritable = (lst.mode & 0o002) !== 0 && (lst.mode & 0o1000) === 0;
         const groupWritable = (lst.mode & 0o020) !== 0 && lst.gid !== 0 && lst.gid !== gid && lst.gid !== 65534;
         if (worldWritable || groupWritable) {
             throw new CliError('PAIRING_FILE_UNSAFE', 'a directory on the pairing link path is writable by group or others');
         }
-        if (dir === home) return;
-        const parent = dirname(dir);
-        if (parent === dir) return;
-        // Keep walking only while inside the home directory; the immediate
-        // parent of an outside-home file has already been checked above.
-        if (dir !== home && !dir.startsWith(home + sep)) return;
-        dir = parent;
+    };
+    let current: string = sep;
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (part === '' || part === '.') continue;
+        if (part === '..') {
+            current = dirname(current);
+            continue;
+        }
+        if (i === lastIndex) break; // the file itself; handled by readLinkFile
+        current = join(current, part);
+        checkDir(current);
     }
 }
 
@@ -342,9 +365,9 @@ function readLinkFile(file: string): string {
             throw new CliError('PAIRING_FILE_UNSAFE', 'pairing link file has an unexpected size');
         }
         // Permissions must be EXACTLY 0600 (README and --help promise this):
-        // 0400/0700 are refused just like 0644, so the check cannot drift
-        // from the documented contract.
-        if ((st.mode & 0o777) !== 0o600) {
+        // 0400/0700 are refused just like 0644, and special bits (setuid,
+        // setgid, sticky) are refused too — compare the full 12-bit mode.
+        if ((st.mode & 0o7777) !== 0o600) {
             throw new CliError(
                 'PAIRING_FILE_UNSAFE',
                 'pairing link file permissions must be exactly 0600 (chmod 600); if it was ever readable by others, re-pair instead'
@@ -459,6 +482,9 @@ function classifyError(error: unknown): CliError {
     }
     if (message.includes('Handshake authentication failed')) {
         return new CliError('AUTH_FAILED', 'handshake authentication failed (wrong code or man-in-the-middle)');
+    }
+    if (message.includes('Invalid HTTP status')) {
+        return new CliError('INVALID_RESPONSE', 'the host sent an invalid HTTP status');
     }
     if (message.includes('pairing code was changed') || message.includes('pairing-replaced')) {
         return new CliError('PAIRING_REPLACED', "the host's pairing code was changed; pair again");
@@ -628,12 +654,13 @@ async function main(): Promise<number> {
         });
 
         const started = Date.now();
+        let responseStatus: number | undefined;
         try {
             // Outbound check (the mirror of the response-side refusal): the
             // holder of the credential must never send it to the host. If
-            // the request body, path or a header value contains the exact
-            // pairing link or code, refuse before anything is transmitted.
-            const outbound = [body || '', path, ...Object.values(headers)].join('\n');
+            // the request body, path or a header NAME or value contains the
+            // exact pairing link or code, refuse before anything is transmitted.
+            const outbound = [body || '', path, ...opts.headerNames, ...Object.values(headers)].join('\n');
             if (secrets.some(secret => outbound.includes(secret))) {
                 throw new CliError('SENSITIVE_CONTENT', 'the request contains credential material and was not sent');
             }
@@ -643,6 +670,7 @@ async function main(): Promise<number> {
                 body,
                 signal: AbortSignal.timeout(opts.timeoutMs),
             });
+            responseStatus = res.status;
             const ms = Date.now() - started;
             if (opts.command === 'probe') {
                 // probe means "the target Alma is reachable AND healthy",
@@ -666,8 +694,15 @@ async function main(): Promise<number> {
                     if (error instanceof CliError && error.category === 'RESPONSE_TOO_LARGE') failure = 'RESPONSE_TOO_LARGE';
                     else throw error;
                 }
+                const explicitlyUnhealthy =
+                    host !== null &&
+                    (host.ok === false ||
+                        (typeof host.status === 'string' && host.status.toLowerCase() !== 'ok') ||
+                        (typeof host.status === 'number' && (host.status < 200 || host.status >= 300)));
                 const healthy =
-                    host !== null && (host.ok === true || host.status === 'ok' || typeof host.app === 'string' || typeof host.name === 'string');
+                    host !== null &&
+                    !explicitlyUnhealthy &&
+                    (host.ok === true || host.status === 'ok' || typeof host.app === 'string' || typeof host.name === 'string');
                 if (failure === null && !healthy) failure = 'INVALID_RESPONSE';
                 console.log(
                     JSON.stringify({
@@ -697,10 +732,25 @@ async function main(): Promise<number> {
             const ce = classifyError(error);
             const ms = Date.now() - started;
             if (opts.command === 'probe') {
-                console.log(JSON.stringify({ ok: false, category: ce.category, error: scrubText(ce.message), via, relay: relayHost === null ? null : scrubText(relayHost), ms }));
+                console.log(
+                    JSON.stringify({
+                        ok: false,
+                        ...(responseStatus !== undefined ? { status: responseStatus } : {}),
+                        category: ce.category,
+                        error: scrubText(ce.message),
+                        via,
+                        relay: relayHost === null ? null : scrubText(relayHost),
+                        ms,
+                    })
+                );
             } else {
                 console.error(`alma-remote: [${ce.category}] ${scrubText(ce.message)}`);
-                emitFetchStatus({ kind: 'error', category: ce.category, ms });
+                emitFetchStatus({
+                    kind: 'error',
+                    category: ce.category,
+                    ...(responseStatus !== undefined ? { status: responseStatus } : {}),
+                    ms,
+                });
             }
             return ce.exitCode;
         } finally {

@@ -164,6 +164,36 @@ EXIT=$?
 check "FIFO pairing path refused promptly (exit 2)" test "$EXIT" -eq 2
 check "FIFO category PAIRING_FILE_UNSAFE" grep -q 'PAIRING_FILE_UNSAFE' "$OUT"
 
+# an untrusted ancestor outside the home (above the immediate parent) is refused
+mkdir -p "$TMP/loose-anc/private"
+chmod 777 "$TMP/loose-anc"
+chmod 700 "$TMP/loose-anc/private"
+mk_link_file "$TMP/loose-anc/private/link" "$LINK_A" 600
+OUT=$TMP/o6e
+EXIT=$(run_cli "$OUT" --link-file "$TMP/loose-anc/private/link" probe)
+check "untrusted outside-home ancestor refused (exit 2)" test "$EXIT" -eq 2
+check "untrusted outside-home ancestor category" grep -q 'PAIRING_FILE_UNSAFE' "$OUT"
+assert_no_secret "untrusted ancestor refusal is secret-free" "$OUT" "$OUT.err"
+
+# an intermediate symlink component is refused even when the final file is regular
+mkdir -p "$TMP/realpriv/sub"
+chmod 700 "$TMP/realpriv" "$TMP/realpriv/sub"
+mk_link_file "$TMP/realpriv/sub/link" "$LINK_A" 600
+ln -s "$TMP/realpriv" "$TMP/linkalias"
+OUT=$TMP/o6f
+EXIT=$(run_cli "$OUT" --link-file "$TMP/linkalias/sub/link" probe)
+check "intermediate symlink refused (exit 2)" test "$EXIT" -eq 2
+check "intermediate symlink category" grep -q 'PAIRING_FILE_UNSAFE' "$OUT"
+assert_no_secret "intermediate symlink refusal is secret-free" "$OUT" "$OUT.err"
+
+# special permission bits on the pairing file are refused (mode is not exactly 0600)
+mk_link_file "$TMP/special-link" "$LINK_A" 4600
+OUT=$TMP/o6g
+EXIT=$(run_cli "$OUT" --link-file "$TMP/special-link" probe)
+check "special permission bits refused (exit 2)" test "$EXIT" -eq 2
+check "special permission bits category" grep -q 'PAIRING_FILE_UNSAFE' "$OUT"
+assert_no_secret "special permission refusal is secret-free" "$OUT" "$OUT.err"
+
 # --- argument strictness ------------------------------------------------------
 
 OUT=$TMP/o8
@@ -174,6 +204,12 @@ OUT=$TMP/o9
 EXIT=$(run_cli "$OUT" --bogus fetch GET /api/health)
 check "unknown option exits 2" test "$EXIT" -eq 2
 check "unknown option fetch emits status line" grep -q '"category":"INVALID_ARGUMENT"' "$OUT.err"
+
+# credential-shaped header NAME in a duplicate --header error must not echo
+OUT=$TMP/o9a
+EXIT=$(run_cli "$OUT" --header "$FAKE_CODE: x" --header "$FAKE_CODE: y" fetch GET /api/health)
+check "duplicate header with credential name exits 2" test "$EXIT" -eq 2
+assert_no_secret "duplicate header error is secret-free" "$OUT" "$OUT.err"
 
 OUT=$TMP/o10
 EXIT=$(run_cli "$OUT" fetch GET /api/health extra1 extra2)
@@ -223,6 +259,13 @@ check "loopback probe exits 0" test "$EXIT" -eq 0
 check "loopback probe ok" grep -q '"ok":true' "$OUT"
 check "probe host detail is whitelisted" grep -q '"app":"alma-fake-host"' "$OUT"
 assert_no_secret "loopback probe is secret-free" "$OUT" "$OUT.err"
+
+# credential in a request header NAME is refused before sending and not echoed
+OUT=$TMP/o16a
+EXIT=$(run_cli "$OUT" --link-file "$TMP/good-link" --direct "$DIRECT" --header "$FAKE_CODE: value" fetch GET /api/health)
+check "credential header name refused (exit 2)" test "$EXIT" -eq 2
+check "credential header name category SENSITIVE_CONTENT" grep -q 'SENSITIVE_CONTENT' "$OUT.err"
+assert_no_secret "credential header name refusal is secret-free" "$OUT" "$OUT.err"
 
 # wrong code: handshake failure is classified and secret-free
 mk_link_file "$TMP/bad-link" "$LINK_B" 600
@@ -292,6 +335,41 @@ kill $BAD_PID 2>/dev/null
 check "unrecognisable health body probe exits 1" test "$EXIT" -eq 1
 check "unrecognisable health body probe not ok" grep -q '"ok":false' "$OUT"
 check "unrecognisable health body category" grep -q 'INVALID_RESPONSE' "$OUT"
+
+# probe must not call an explicitly unhealthy host healthy just because an
+# app/name field is present (R10)
+FAKE_CODE=$FAKE_CODE FAKE_HEALTH_MODE=unhealthy bun run test/fake-host.ts 0 >"$TMP/host-unhealthy.out" 2>"$TMP/host-unhealthy.err" &
+UNHEALTHY_PID=$!
+for _ in $(seq 1 50); do grep -q '^READY ' "$TMP/host-unhealthy.out" && break; sleep 0.1; done
+UNHEALTHY_PORT=$(sed -n 's/^READY //p' "$TMP/host-unhealthy.out" | head -1)
+OUT=$TMP/o25
+EXIT=$(run_cli "$OUT" --link-file "$TMP/good-link" --direct "ws://127.0.0.1:$UNHEALTHY_PORT/__alma_e2e__" probe)
+kill $UNHEALTHY_PID 2>/dev/null
+check "explicitly unhealthy probe exits 1" test "$EXIT" -eq 1
+check "explicitly unhealthy probe not ok" grep -q '"ok":false' "$OUT"
+check "explicitly unhealthy probe keeps app detail" grep -q '"app":"alma-fake-host"' "$OUT"
+assert_no_secret "unhealthy probe is secret-free" "$OUT" "$OUT.err"
+
+# invalid host status (0) is never treated as an HTTP success (R4)
+OUT=$TMP/o26
+EXIT=$(run_cli "$OUT" --link-file "$TMP/good-link" --direct "$DIRECT" fetch GET /api/zero-status)
+check "zero status is not a success" test "$EXIT" -ne 0
+check "zero status category INVALID_RESPONSE" grep -q '"category":"INVALID_RESPONSE"' "$OUT.err"
+check "zero status emits no http status line" bash -c "! grep -q '\"kind\":\"http\"' '$OUT.err'"
+
+# a body read error after the HTTP status keeps that status and category (R9)
+OUT=$TMP/o27
+EXIT=$(run_cli "$OUT" --link-file "$TMP/good-link" --direct "$DIRECT" fetch GET /api/head-error)
+check "head-error fetch fails" test "$EXIT" -ne 0
+check "head-error preserves HTTP status 200" grep -q '"status":200' "$OUT.err"
+check "head-error preserves error category" grep -q '"category":"UPSTREAM_ERROR"' "$OUT.err"
+
+# a timeout after the HTTP status keeps that status and TIMEOUT category (R9)
+OUT=$TMP/o28
+EXIT=$(run_cli "$OUT" --link-file "$TMP/good-link" --direct "$DIRECT" --timeout 500 fetch GET /api/head-hang)
+check "head-hang fetch times out" test "$EXIT" -eq 3
+check "head-hang preserves HTTP status 200" grep -q '"status":200' "$OUT.err"
+check "head-hang preserves TIMEOUT category" grep -q '"category":"TIMEOUT"' "$OUT.err"
 
 echo
 echo "cli-security: $PASS passed, $FAIL failed"
